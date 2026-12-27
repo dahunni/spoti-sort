@@ -84,6 +84,7 @@ class Config:
         self._ensure_dir()
         self._load()
         self._seed_from_env()
+        self.secure_files()
 
     def _ensure_dir(self) -> None:
         try:
@@ -385,8 +386,29 @@ class Config:
     def check_ui_password(self, supplied: str) -> bool:
         env_password = _env("UI_PASSWORD")
         if env_password:
-            return hmac.compare_digest(supplied or "", env_password)
+            # Bytes, not str: compare_digest raises on non-ASCII str input.
+            return hmac.compare_digest((supplied or "").encode("utf-8"),
+                                       env_password.encode("utf-8"))
         return verify_password(supplied or "", str(self._data["ui_password_hash"]))
+
+    @property
+    def auth_material(self) -> str:
+        """Whatever currently defines the password; changes whenever it does."""
+        return _env("UI_PASSWORD") or str(self._data["ui_password_hash"])
+
+    @property
+    def allowed_hosts(self) -> set:
+        """Hostnames accepted in the Host header, besides IP literals."""
+        hosts = {"localhost"}
+        for url in (self.public_url, self.redirect_uri):
+            name = urlparse(url).hostname if url else None
+            if name:
+                hosts.add(name.lower().rstrip("."))
+        for item in _env("ALLOWED_HOSTS").split(","):
+            item = item.strip().lower().rstrip(".")
+            if item:
+                hosts.add(item)
+        return hosts
 
     def set_ui_password(self, password: str) -> None:
         """Store a UI password as a PBKDF2 hash, or clear it with an empty string."""
@@ -457,6 +479,20 @@ class Config:
             os.replace(tmp, self.state_path)
         except OSError as exc:
             log.warning("could not persist state: %s", exc)
+
+    def secure_files(self) -> None:
+        """Owner-only permissions on everything holding a secret.
+
+        spotipy before 2.25.1 wrote the token cache world-readable, so an
+        upgraded instance still has a 0644 file until something fixes it.
+        """
+        for path in (self.path, self.token_path, self.state_path,
+                     os.path.join(self.dir, "secret_key")):
+            try:
+                if os.path.isfile(path):
+                    os.chmod(path, 0o600)
+            except OSError:
+                pass
 
     def forget_token(self) -> None:
         try:

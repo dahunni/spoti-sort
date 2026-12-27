@@ -97,7 +97,9 @@ exist.
 | `HOST` | `0.0.0.0` | Bind address. |
 | `CONFIG_DIR` | `/config` | Where settings and the token are stored. |
 | `UI_PASSWORD` | – | If set, the UI asks for this password. Can be set in the UI instead, where it is stored as a PBKDF2 hash. |
-| `TRUST_PROXY` | – | Set to `1` behind a reverse proxy so `X-Forwarded-Proto`/`-For` are honoured. |
+| `TRUST_PROXY` | – | Set to `1` behind a reverse proxy so `X-Forwarded-Proto`/`-For` are honoured. Required for the login lockout to tell clients apart behind a proxy. |
+| `ALLOWED_HOSTS` | – | Extra hostnames the UI may be reached on, comma-separated. IP addresses, `localhost` and the hosts of `PUBLIC_URL`/`REDIRECT_URI` are always allowed; other names get HTTP 400 (DNS-rebinding protection). `*` disables the check. |
+| `PUID` / `PGID` | `1000` | User and group the app runs as. The container starts as root only to hand `/config` to them. |
 | `PLAYLIST_IDS` | – | Seeds the playlist selection on first boot. Accepts ids, URLs or `spotify:` URIs. |
 | `INTERVAL_MINUTES` | `60` | Overrides the schedule. |
 | `SORT_ORDER` | `newest_first` | Default order for newly selected playlists. Per-playlist orders are set in the UI. |

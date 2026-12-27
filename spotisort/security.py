@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import ipaddress
 import os
 import secrets
 import threading
@@ -86,6 +87,34 @@ def csrf_ok(supplied: Optional[str], expected: Optional[str]) -> bool:
     if not supplied or not expected:
         return False
     return hmac.compare_digest(str(supplied), str(expected))
+
+
+def host_allowed(host: Optional[str], allowed: "set[str]") -> bool:
+    """Whether a request's Host header names this instance.
+
+    Defeats DNS rebinding: a hostile page can point its own hostname at
+    127.0.0.1 or a LAN address, but the browser still sends *that* hostname as
+    Host. IP literals are always accepted (rebinding can't produce one), as is
+    anything in ``allowed``; ``"*"`` in ``allowed`` turns the check off.
+    """
+    if "*" in allowed:
+        return True
+    value = (host or "").strip().lower()
+    if not value:
+        return False
+    if value.startswith("["):                       # [::1]:8080
+        name = value[1:value.find("]")] if "]" in value else value[1:]
+    elif value.count(":") == 1:                     # name:port
+        name = value.split(":", 1)[0]
+    else:                                           # bare name or bare IPv6
+        name = value
+    name = name.rstrip(".")
+    try:
+        ipaddress.ip_address(name)
+        return True
+    except ValueError:
+        pass
+    return name in allowed
 
 
 def client_key(remote_addr: Optional[str]) -> str:

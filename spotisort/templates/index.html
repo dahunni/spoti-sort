@@ -6,7 +6,7 @@
     <span class="dot ok"></span><span id="account-name">—</span>
     <div class="account-actions">
       <button class="link" id="disconnect">Disconnect</button>
-      {% if has_password %}<form method="post" action="{{ url_for('logout') }}"><button class="link" type="submit">Sign out</button></form>{% endif %}
+      {% if has_password %}<form method="post" action="{{ url_for('logout') }}"><input type="hidden" name="csrf_token" value="{{ bootstrap.csrf }}"><button class="link" type="submit">Sign out</button></form>{% endif %}
     </div>
   </div>
 </div>

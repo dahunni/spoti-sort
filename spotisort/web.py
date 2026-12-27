@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import hashlib
 import hmac
 import logging
 import time
@@ -18,8 +19,8 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 from . import __version__
 from .config import Config, clamp_interval, clean_public_url
 from .scheduler import Scheduler
-from .security import (LoginLimiter, client_key, csrf_ok, new_csrf_token,
-                       trust_proxy)
+from .security import (LoginLimiter, client_key, csrf_ok, host_allowed,
+                       new_csrf_token, trust_proxy)
 from .sorter import NEWEST_FIRST, OLDEST_FIRST
 from .spotify import NotAuthenticated, SpotifyClient, make_oauth, missing_scopes
 
@@ -292,6 +293,19 @@ def create_app(config: Optional[Config] = None) -> Flask:
         # Single source of truth in spotisort/__init__.py; also the Docker tag.
         return {"version": __version__}
 
+    @app.before_request
+    def check_host():
+        # DNS rebinding: without this, any web page the owner visits could rebind
+        # its own hostname to this instance and drive the API with full access.
+        if request.path == "/healthz":
+            return None
+        if not host_allowed(request.host, config.allowed_hosts):
+            log.warning("rejected request for unknown host %r from %s",
+                        request.host, client_key(request.remote_addr))
+            return ("Unknown host. Set PUBLIC_URL or ALLOWED_HOSTS to the address "
+                    "you reach spoti-sort on.\n", 400, {"Content-Type": "text/plain"})
+        return None
+
     @app.after_request
     def security_headers(response):
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
@@ -311,8 +325,18 @@ def create_app(config: Optional[Config] = None) -> Flask:
             response.headers.setdefault("X-Robots-Tag", "noindex, nofollow")
         return response
 
+    def auth_stamp() -> str:
+        # Bound to the current password: changing (or removing and re-adding) it
+        # changes the stamp, which signs every existing session out. A plain
+        # `True` would survive a password change for the cookie's 30-day life.
+        material = config.auth_material.encode("utf-8")
+        return hmac.new(app.secret_key, b"ui-auth\0" + material, hashlib.sha256).hexdigest()
+
     def authed() -> bool:
-        return not config.auth_enabled or session.get("ui_ok") is True
+        if not config.auth_enabled:
+            return True
+        stamp = session.get("ui_ok")
+        return isinstance(stamp, str) and hmac.compare_digest(stamp, auth_stamp())
 
     def ensure_csrf() -> str:
         token = session.get("csrf")
@@ -329,8 +353,10 @@ def create_app(config: Optional[Config] = None) -> Flask:
                     return jsonify({"error": "unauthorised"}), 401
                 return redirect(url_for("login", next=request.path))
             # Session-cookie auth means a POST needs CSRF protection of its own;
-            # SameSite alone isn't a guarantee across all browsers.
-            if request.method == "POST" and config.auth_enabled:
+            # SameSite alone isn't a guarantee across all browsers. Enforced even
+            # without a password: otherwise any site could POST bodyless requests
+            # such as /api/disconnect to an open instance.
+            if request.method == "POST":
                 if not csrf_ok(request.headers.get("X-CSRF-Token"), session.get("csrf")):
                     return jsonify({"error": "stale session, reload the page"}), 403
             return view(*args, **kwargs)
@@ -363,7 +389,7 @@ def create_app(config: Optional[Config] = None) -> Flask:
             # New session identifier on privilege change, so a pre-set cookie can't
             # be reused as an authenticated one.
             session.clear()
-            session["ui_ok"] = True
+            session["ui_ok"] = auth_stamp()
             session["csrf"] = new_csrf_token()
             session.permanent = True
             target = request.args.get("next") or url_for("index")
@@ -414,6 +440,8 @@ def create_app(config: Optional[Config] = None) -> Flask:
 
     @app.post("/logout")
     def logout():
+        if not csrf_ok(request.form.get("csrf_token"), session.get("csrf")):
+            return redirect(url_for("index"))
         session.clear()
         return redirect(url_for("index"))
 
@@ -434,10 +462,15 @@ def create_app(config: Optional[Config] = None) -> Flask:
     @app.get("/connect")
     @login_required
     def connect():
+        # OAuth `state`: ties the callback to this browser's own Connect click, so
+        # nobody can push their own authorisation code at /callback and swap the
+        # stored token for one on their account.
+        oauth_state = new_csrf_token()
         try:
-            url = state.oauth().get_authorize_url()
+            url = state.oauth().get_authorize_url(state=oauth_state)
         except NotAuthenticated as exc:
             return redirect(url_for("index", error=str(exc)))
+        session["oauth_state"] = oauth_state
         # One source of truth for the authorize URL. The old firstrun.py hand-built
         # it with a duplicated scope string that could silently drift from the one
         # the token was actually cached with.
@@ -447,6 +480,12 @@ def create_app(config: Optional[Config] = None) -> Flask:
     def callback():
         error = request.args.get("error")
         code = request.args.get("code")
+        expected = session.pop("oauth_state", None)
+        if not csrf_ok(request.args.get("state"), expected):
+            # Not ours: leave the stored token and the UI's error banner alone.
+            log.warning("ignored oauth callback with missing or wrong state from %s",
+                        client_key(request.remote_addr))
+            return redirect(url_for("index"))
         if error:
             state._auth_error = "Spotify returned: %s" % error
             return redirect(url_for("index"))
@@ -455,6 +494,7 @@ def create_app(config: Optional[Config] = None) -> Flask:
             return redirect(url_for("index"))
         try:
             state.oauth().get_access_token(code, as_dict=False, check_cache=False)
+            config.secure_files()
             state.reset_client()
             state._auth_error = ""
         except Exception as exc:  # noqa: BLE001 - surface any failure in the UI
@@ -483,15 +523,22 @@ def create_app(config: Optional[Config] = None) -> Flask:
             found = query.get("code")
             if not found:
                 return jsonify({"error": "that address has no ?code= in it"}), 400
+            pasted_state = (query.get("state") or [None])[0]
+            expected = session.get("oauth_state")
+            if pasted_state and expected and not csrf_ok(pasted_state, expected):
+                return jsonify({"error": "that address is from a different authorisation "
+                                         "attempt — click Connect again"}), 400
             code = found[0]
         try:
             state.oauth().get_access_token(code, as_dict=False, check_cache=False)
+            config.secure_files()
         except NotAuthenticated as exc:
             return jsonify({"error": str(exc)}), 400
         except Exception as exc:  # noqa: BLE001 - spotipy raises assorted types here
             log.warning("manual token exchange failed: %s", exc)
             return jsonify({"error": "Spotify rejected that code. Codes are single-use "
                                      "and expire quickly — authorise again for a fresh one."}), 400
+        session.pop("oauth_state", None)
         state.reset_client()
         state._auth_error = ""
         return jsonify({"ok": True})
@@ -613,7 +660,9 @@ def create_app(config: Optional[Config] = None) -> Flask:
             config.clear_tesla_token()
             config.clear_pairing_code()
             revoked = True
-        session["ui_ok"] = True
+        # Re-stamp this session against the new password; every other session
+        # was signed against the old one and is now logged out.
+        session["ui_ok"] = auth_stamp()
         session["csrf"] = new_csrf_token()
         return jsonify({"ok": True, "enabled": config.auth_enabled,
                         "tesla_revoked": revoked, "csrf_token": session["csrf"]})
