@@ -136,7 +136,17 @@ upstream call), `MEMBERSHIP_TTL` (duplicate check; updated in place on our own w
 Two independent doors:
 
 - **UI** — optional password (PBKDF2, or `UI_PASSWORD`), session cookie, CSRF header on
-  every state-changing request, escalating per-address lockout.
+  every state-changing request (with or without a password), escalating per-address
+  lockout. The session's login stamp is an HMAC of the current password material, so
+  changing the password signs every other session out.
+- **Host header** — only IP literals, `localhost`, the `PUBLIC_URL`/`REDIRECT_URI` hosts
+  and `ALLOWED_HOSTS` are served; anything else is a 400. This is what stops DNS
+  rebinding from turning a page the owner visits into a client of an open instance.
+- **OAuth callback** — `/connect` stores a random `state` in the session and `/callback`
+  ignores any callback that doesn't carry it, so a stranger can't push their own
+  authorisation code and swap the stored token.
+- **Files** — `config.json`, `tokens.json` and `secret_key` are kept at 0600, and the
+  container drops root (`PUID`/`PGID`) before starting the app.
 - **Tesla link** — a URL-borne token, no session. Deliberately narrow: read playback, and add
   or remove the currently playing track on a playlist marked `add`. **A UI password is
   required before a link can exist**, and removing the password revokes the link — the link

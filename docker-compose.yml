@@ -18,4 +18,7 @@ services:
       # Only needed if the callback address differs from PUBLIC_URL:
       # - REDIRECT_URI=
       # - UI_PASSWORD=
+      # Behind a reverse proxy (nginx, Traefik, Nginx Proxy Manager...), so the login
+      # lockout sees real client addresses instead of the proxy's:
+      # - TRUST_PROXY=1
       - TZ=Europe/Berlin

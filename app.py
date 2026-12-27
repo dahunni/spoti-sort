@@ -46,7 +46,13 @@ def main() -> int:
         log.info("no Spotify credentials yet - open the web UI to enter them")
 
     from waitress import serve
-    serve(app, host=host, port=config.port, threads=8, ident="spoti-sort")
+    from spotisort.security import trust_proxy
+    # waitress strips X-Forwarded-* by default before the app ever sees them,
+    # which silently disabled TRUST_PROXY: every client behind a proxy looked
+    # like the proxy, sharing one login-lockout bucket. When TRUST_PROXY is set,
+    # leave the headers alone and let ProxyFix in create_app() apply them.
+    serve(app, host=host, port=config.port, threads=8, ident="spoti-sort",
+          clear_untrusted_proxy_headers=not trust_proxy())
     return 0
 
 
